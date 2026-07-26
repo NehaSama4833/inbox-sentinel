@@ -1,0 +1,249 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Inbox Sentinel — an always-on, event-triggered AI agent.
+  Drop a file in the inbox bucket; the agent tags/summarizes it, watches for
+  urgency, nudges stale threads, and keeps a rolling digest — no button, no
+  schedule, just the event.
+
+Parameters:
+  DigestEmailFrom:
+    Type: String
+    Description: SES-verified "from" address for alerts/digest emails
+  DigestEmailTo:
+    Type: String
+    Description: Where alerts and digest emails should be sent
+  BedrockModelId:
+    Type: String
+    Default: anthropic.claude-haiku-4-5-20251001-v1:0
+  StaleHours:
+    Type: Number
+    Default: 48
+  BudgetLimitUSD:
+    Type: Number
+    Default: 5
+    Description: Get emailed if AWS spend crosses this amount
+  GmailSecretName:
+    Type: String
+    Default: inbox-sentinel-gmail-creds
+    Description: Name of the Secrets Manager secret holding your Gmail OAuth credentials
+
+Resources:
+
+  InboxBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "inbox-sentinel-${AWS::AccountId}-${AWS::Region}"
+      CorsConfiguration:
+        CorsRules:
+          - AllowedOrigins: ["*"]
+            AllowedMethods: [PUT, GET]
+            AllowedHeaders: ["*"]
+
+  SentinelTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: inbox-sentinel-state
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+        - AttributeName: sk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+        - AttributeName: sk
+          KeyType: RANGE
+
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: inbox-sentinel-alerts
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref DigestEmailTo
+
+  SentinelFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: inbox-sentinel-agent
+      CodeUri: lambda/
+      Handler: app.handler
+      Runtime: python3.12
+      Timeout: 60
+      MemorySize: 256
+      Events:
+        NewInboxItem:
+          Type: S3
+          Properties:
+            Bucket: !Ref InboxBucket
+            Events: s3:ObjectCreated:*
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref SentinelTable
+          ALERT_TOPIC_ARN: !Ref AlertTopic
+          DIGEST_EMAIL_FROM: !Ref DigestEmailFrom
+          DIGEST_EMAIL_TO: !Ref DigestEmailTo
+          BEDROCK_MODEL_ID: !Ref BedrockModelId
+          STALE_HOURS: !Ref StaleHours
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref SentinelTable
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt AlertTopic.TopicName
+        - Statement:
+            - Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+              Resource: "*"
+            - Effect: Allow
+              Action:
+                - ses:SendEmail
+                - ses:SendRawEmail
+              Resource: "*"
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+              Resource: !Sub "arn:aws:s3:::inbox-sentinel-${AWS::AccountId}-${AWS::Region}/*"
+
+  GmailPollFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: inbox-sentinel-gmail-poller
+      CodeUri: gmail_poller/
+      Handler: app.handler
+      Runtime: python3.12
+      Timeout: 60
+      MemorySize: 256
+      Events:
+        Schedule:
+          Type: Schedule
+          Properties:
+            Schedule: rate(5 minutes)
+            Enabled: true
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref SentinelTable
+          INBOX_BUCKET: !Ref InboxBucket
+          GMAIL_SECRET_NAME: !Ref GmailSecretName
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref SentinelTable
+        - S3CrudPolicy:
+            BucketName: !Ref InboxBucket
+        - Statement:
+            - Effect: Allow
+              Action:
+                - secretsmanager:GetSecretValue
+              Resource: !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${GmailSecretName}*"
+
+  SentinelHttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      CorsConfiguration:
+        AllowOrigins: ["*"]
+        AllowMethods: [GET, POST, OPTIONS]
+        AllowHeaders: ["Content-Type"]
+
+  GetDigestFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: inbox-sentinel-get-digest
+      CodeUri: api/
+      Handler: get_digest.handler
+      Runtime: python3.12
+      Timeout: 15
+      MemorySize: 128
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref SentinelTable
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref SentinelTable
+      Events:
+        GetDigest:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref SentinelHttpApi
+            Path: /digest
+            Method: GET
+
+  GetUploadUrlFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: inbox-sentinel-get-upload-url
+      CodeUri: api/
+      Handler: get_upload_url.handler
+      Runtime: python3.12
+      Timeout: 15
+      MemorySize: 128
+      Environment:
+        Variables:
+          INBOX_BUCKET: !Ref InboxBucket
+      Policies:
+        - S3CrudPolicy:
+            BucketName: !Ref InboxBucket
+      Events:
+        GetUploadUrl:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref SentinelHttpApi
+            Path: /upload-url
+            Method: POST
+
+  WebBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "inbox-sentinel-web-${AWS::AccountId}-${AWS::Region}"
+      WebsiteConfiguration:
+        IndexDocument: index.html
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: false
+        BlockPublicPolicy: false
+        IgnorePublicAcls: false
+        RestrictPublicBuckets: false
+
+  WebBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref WebBucket
+      PolicyDocument:
+        Statement:
+          - Effect: Allow
+            Principal: "*"
+            Action: s3:GetObject
+            Resource: !Sub "${WebBucket.Arn}/*"
+
+  BillingAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: inbox-sentinel-billing-alarm
+      AlarmDescription: Emails me if my AWS bill goes above the limit I set
+      Namespace: AWS/Billing
+      MetricName: EstimatedCharges
+      Dimensions:
+        - Name: Currency
+          Value: USD
+      Statistic: Maximum
+      Period: 21600
+      EvaluationPeriods: 1
+      Threshold: !Ref BudgetLimitUSD
+      ComparisonOperator: GreaterThanThreshold
+      AlarmActions:
+        - !Ref AlertTopic
+
+Outputs:
+  InboxBucketName:
+    Value: !Ref InboxBucket
+    Description: Drop new files here to trigger the agent
+  StateTableName:
+    Value: !Ref SentinelTable
+  AlertTopicArn:
+    Value: !Ref AlertTopic
+  ApiUrl:
+    Value: !Sub "https://${SentinelHttpApi}.execute-api.${AWS::Region}.amazonaws.com"
+    Description: Paste this into API_URL in web/index.html
+  WebsiteUrl:
+    Value: !GetAtt WebBucket.WebsiteURL
+    Description: Your live dashboard, once index.html is uploaded

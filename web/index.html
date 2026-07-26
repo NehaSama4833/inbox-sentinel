@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Inbox Sentinel</title>
+<style>
+  :root {
+    --bg: #0f1115;
+    --card: #1a1d24;
+    --border: #2a2e38;
+    --text: #e8e9ec;
+    --muted: #8b8f9a;
+    --accent: #5b8cff;
+    --urgent: #ff5b6a;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    padding: 32px 16px 80px;
+  }
+  .wrap { max-width: 760px; margin: 0 auto; }
+  h1 { font-size: 22px; font-weight: 600; margin-bottom: 4px; }
+  .sub { color: var(--muted); font-size: 14px; margin-bottom: 28px; }
+
+  #dropzone {
+    border: 2px dashed var(--border);
+    border-radius: 12px;
+    padding: 32px;
+    text-align: center;
+    color: var(--muted);
+    cursor: pointer;
+    transition: 0.15s;
+    margin-bottom: 32px;
+  }
+  #dropzone.drag { border-color: var(--accent); color: var(--text); background: #161a22; }
+  #fileInput { display: none; }
+  #status { font-size: 13px; margin-top: 8px; min-height: 18px; }
+
+  .item {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px 16px;
+    margin-bottom: 10px;
+  }
+  .item.urgent { border-color: var(--urgent); }
+  .item-top { display: flex; justify-content: space-between; align-items: start; gap: 12px; }
+  .summary { font-size: 14px; line-height: 1.4; }
+  .badge {
+    font-size: 11px; padding: 2px 8px; border-radius: 20px;
+    background: var(--urgent); color: white; white-space: nowrap;
+  }
+  .tags { margin-top: 6px; }
+  .tag {
+    display: inline-block; font-size: 11px; color: var(--muted);
+    border: 1px solid var(--border); padding: 1px 8px; border-radius: 20px;
+    margin-right: 6px;
+  }
+  .followup {
+    margin-top: 10px; font-size: 13px; color: var(--muted);
+    border-left: 2px solid var(--accent); padding-left: 10px;
+  }
+  #empty { color: var(--muted); font-size: 14px; text-align: center; padding: 40px 0; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Inbox Sentinel</h1>
+  <div class="sub">Live digest — refreshes automatically every 15s</div>
+
+  <div id="dropzone">
+    Drop a file here, or click to upload
+    <input type="file" id="fileInput">
+    <div id="status"></div>
+  </div>
+
+  <div id="feed"></div>
+  <div id="empty" style="display:none">Nothing here yet — drop a file or wait for the next email check.</div>
+</div>
+
+<script>
+  // Fill this in after deploy (README explains where to find it)
+  const API_URL = "https://qjwx6nq7n1.execute-api.us-east-1.amazonaws.com";
+
+  const dropzone = document.getElementById("dropzone");
+  const fileInput = document.getElementById("fileInput");
+  const statusEl = document.getElementById("status");
+  const feed = document.getElementById("feed");
+  const empty = document.getElementById("empty");
+
+  dropzone.addEventListener("click", () => fileInput.click());
+  dropzone.addEventListener("dragover", e => { e.preventDefault(); dropzone.classList.add("drag"); });
+  dropzone.addEventListener("dragleave", () => dropzone.classList.remove("drag"));
+  dropzone.addEventListener("drop", e => {
+    e.preventDefault();
+    dropzone.classList.remove("drag");
+    if (e.dataTransfer.files.length) uploadFile(e.dataTransfer.files[0]);
+  });
+  fileInput.addEventListener("change", () => {
+    if (fileInput.files.length) uploadFile(fileInput.files[0]);
+  });
+
+  async function uploadFile(file) {
+    statusEl.textContent = "Uploading...";
+    try {
+      const r = await fetch(`${API_URL}/upload-url`, {
+        method: "POST",
+        body: JSON.stringify({ filename: file.name }),
+      });
+      const { uploadUrl } = await r.json();
+      await fetch(uploadUrl, { method: "PUT", body: file });
+      statusEl.textContent = `Uploaded "${file.name}" — the agent is on it.`;
+      setTimeout(loadDigest, 4000);
+    } catch (err) {
+      statusEl.textContent = "Upload failed. Check the console for details.";
+      console.error(err);
+    }
+  }
+
+  async function loadDigest() {
+    try {
+      const r = await fetch(`${API_URL}/digest`);
+      const items = await r.json();
+      feed.innerHTML = "";
+      empty.style.display = items.length ? "none" : "block";
+      for (const it of items) {
+        const div = document.createElement("div");
+        div.className = "item" + (it.is_urgent ? " urgent" : "");
+        div.innerHTML = `
+          <div class="item-top">
+            <div class="summary">${escapeHtml(it.summary || "")}</div>
+            ${it.is_urgent ? '<span class="badge">URGENT</span>' : ""}
+          </div>
+          <div class="tags">${(it.tags || []).map(t => `<span class="tag">${escapeHtml(t)}</span>`).join("")}</div>
+          ${it.followup_draft ? `<div class="followup">${escapeHtml(it.followup_draft)}</div>` : ""}
+        `;
+        feed.appendChild(div);
+      }
+    } catch (err) {
+      console.error(err);
+    }
+  }
+
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+  }
+
+  loadDigest();
+  setInterval(loadDigest, 15000);
+</script>
+</body>
+</html>

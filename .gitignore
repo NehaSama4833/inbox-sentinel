@@ -1,0 +1,26 @@
+# AWS build artifacts
+.aws-sam/
+# Local SAM config
+samconfig.toml
+# Environment files
+.env
+.env.*
+# Python cache
+__pycache__/
+*.pyc
+# IDE
+.vscode/
+.idea/
+# Logs
+*.log
+# macOS
+.DS_Store
+
+# Gmail OAuth credentials - NEVER commit these
+client_secret.json
+client_secret*.json
+gmail-secret.json
+
+# Test files created during setup
+test.txt
+chill.txt
